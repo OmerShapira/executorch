@@ -42,6 +42,11 @@ void scatter_src_helper(
     dim += nonzero_dim(in);
   }
 
+  if (index.dim() == 0) {
+    out_data[index_data[0]] = src_data[0];
+    return;
+  }
+
   for (const auto ix : c10::irange(index.numel())) {
     // @lint-ignore CLANGTIDY facebook-hte-CArray
     size_t ix_coord[kTensorDimensionLimit];
