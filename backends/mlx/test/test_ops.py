@@ -365,10 +365,12 @@ class ClampTest(OpTestCase):
         shape: Tuple[int, ...] = (2, 3, 4),
         min_val: Optional[float] = None,
         max_val: Optional[float] = None,
+        dtype: torch.dtype = torch.float32,
     ):
         self.shape = shape
         self.min_val = min_val
         self.max_val = max_val
+        self.dtype = dtype
 
         # Build descriptive name
         parts = ["clamp"]
@@ -380,6 +382,8 @@ class ClampTest(OpTestCase):
             parts.append("none")
         shape_str = "x".join(str(s) for s in shape)
         parts.append(shape_str)
+        if dtype != torch.float32:
+            parts.append(str(dtype).replace("torch.", ""))
         self.name = "_".join(parts)
 
     @classmethod
@@ -395,14 +399,18 @@ class ClampTest(OpTestCase):
             cls(shape=(10,), min_val=-1.0, max_val=1.0),
             cls(shape=(4, 8), min_val=0.0, max_val=None),  # ReLU-like
             cls(shape=(2, 8, 16), min_val=-0.25, max_val=0.75),
+            # Eager clamps an int tensor with fractional bounds in float32.
+            cls(shape=(4, 8), min_val=-0.5, max_val=1.5, dtype=torch.int64),
         ]
 
     def create_model(self) -> nn.Module:
         return ClampModel(self.min_val, self.max_val)
 
     def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+        if not self.dtype.is_floating_point:
+            return (torch.randint(-3, 4, self.shape, dtype=self.dtype),)
         # Create inputs with values that span beyond typical clamp range
-        x = torch.randn(self.shape) * 2  # values roughly in [-4, 4]
+        x = torch.randn(self.shape, dtype=self.dtype) * 2  # values roughly in [-4, 4]
         return (x,)
 
 
@@ -5837,6 +5845,7 @@ class CompareScalarModel(nn.Module):
 def _make_compare_scalar_test(
     op_name: str,
     op_fn: Callable,
+    int_scalar: float,
 ) -> type:
     """Generate a registered OpTestCase subclass for a comparison Scalar op."""
 
@@ -5862,9 +5871,14 @@ def _make_compare_scalar_test(
                 cls(shape=(16,), scalar=0.0, dtype=torch.float32),
                 cls(shape=(4, 4), scalar=0.5, dtype=torch.float32),
                 cls(shape=(2, 3, 4), scalar=-1.0, dtype=torch.float32),
+                # Eager compares an int tensor with a fractional scalar in float32.
+                cls(shape=(16,), scalar=int_scalar, dtype=torch.int64),
             ]
 
         def create_inputs(self) -> Tuple[torch.Tensor, ...]:
+            if not self.dtype.is_floating_point:
+                # Holds 0, the only int where truncating the scalar changes the result.
+                return (torch.arange(-8, 8, dtype=self.dtype).reshape(self.shape),)
             return (torch.randn(self.shape, dtype=self.dtype),)
 
         def create_model(self) -> nn.Module:
@@ -5875,13 +5889,15 @@ def _make_compare_scalar_test(
     return _Test
 
 
+# Lifted as an int, int_scalar would be 0, which changes each result at 0:
+# 0 < 0.5 is True, 0 < 0 is not. For <= and >, only a negative scalar does.
 _COMPARE_SCALAR_TESTS = [
-    {"op_name": "less_scalar", "op_fn": torch.lt},
-    {"op_name": "less_equal_scalar", "op_fn": torch.le},
-    {"op_name": "greater_scalar", "op_fn": torch.gt},
-    {"op_name": "greater_equal_scalar", "op_fn": torch.ge},
-    {"op_name": "equal_scalar", "op_fn": torch.eq},
-    {"op_name": "not_equal_scalar", "op_fn": torch.ne},
+    {"op_name": "less_scalar", "op_fn": torch.lt, "int_scalar": 0.5},
+    {"op_name": "less_equal_scalar", "op_fn": torch.le, "int_scalar": -0.5},
+    {"op_name": "greater_scalar", "op_fn": torch.gt, "int_scalar": -0.5},
+    {"op_name": "greater_equal_scalar", "op_fn": torch.ge, "int_scalar": 0.5},
+    {"op_name": "equal_scalar", "op_fn": torch.eq, "int_scalar": 0.5},
+    {"op_name": "not_equal_scalar", "op_fn": torch.ne, "int_scalar": -0.5},
 ]
 
 for _entry in _COMPARE_SCALAR_TESTS:

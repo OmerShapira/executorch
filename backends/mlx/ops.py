@@ -817,8 +817,9 @@ _BINARY_OPS: List[Tuple[List[Any], Any, str, bool]] = [
 def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
     """Create a handler for a binary op: (a, b) -> node_cls(a, b, out).
 
-    When lift_b is True, scalar b values are lifted to 0-D constant tensors
-    via emit_lifted_constant, using a's dtype.
+    When lift_b is True, a scalar b is lifted to a 0-D constant tensor via
+    emit_lifted_constant. A Python scalar takes eager's promoted dtype
+    (torch.result_type), and a SymInt takes a's dtype.
     """
 
     def handler(P: MLXProgramBuilder, n: Node) -> Slot:
@@ -829,6 +830,9 @@ def _make_binary_handler(node_cls: Any, op_name: str, lift_b: bool):
         if lift_b and (not isinstance(b, Slot) or b.id_type != IdType.Tensor):
             input_meta = n.args[0].meta.get("val")
             dtype = input_meta.dtype if input_meta is not None else torch.float32
+            if input_meta is not None and not isinstance(b, Slot):
+                # An int tensor compares with 0.5 in float32, so 0 >= 0.5 is False.
+                dtype = torch.result_type(input_meta, b)
             b = emit_lifted_constant(P, b, dtype)
         out = P.make_or_get_slot(n)
         P.emit(node_cls(a=P.slot_to_tid(a), b=P.slot_to_tid(b), out=P.slot_to_tid(out)))
@@ -1403,8 +1407,9 @@ def _add_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.add.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.add.Tensor")
     a, b = args
-    input_meta = n.args[0].meta.get("val")
-    dtype = input_meta.dtype if input_meta is not None else torch.float32
+    # b and alpha take the output dtype, as int64 + 0.5 gives float32 in eager.
+    out_meta = n.meta.get("val")
+    dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
     alpha = P.kwargs(n).get("alpha", 1)
@@ -4072,8 +4077,9 @@ def _sub_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     require_args(args, 2, 2, "aten.sub.Tensor")
     require_kwargs(P.kwargs(n), {"alpha"}, "aten.sub.Tensor")
     a, b = args
-    input_meta = n.args[0].meta.get("val")
-    dtype = input_meta.dtype if input_meta is not None else torch.float32
+    # b and alpha take the output dtype, as int64 - 0.5 gives float32 in eager.
+    out_meta = n.meta.get("val")
+    dtype = out_meta.dtype if out_meta is not None else torch.float32
     if not isinstance(b, Slot):
         b = emit_lifted_constant(P, b, dtype)
     alpha = P.kwargs(n).get("alpha", 1)
@@ -4308,10 +4314,12 @@ def _clamp_handler(P: MLXProgramBuilder, n: Node) -> Slot:
     min_val = args[1] if len(args) > 1 else None
     max_val = args[2] if len(args) > 2 else None
 
-    x_meta = n.args[0].meta.get("val")
-    if x_meta is None:
-        raise ValueError("Input tensor metadata not found for clamp")
-    dtype = x_meta.dtype
+    out_meta = n.meta.get("val")
+    if out_meta is None:
+        raise ValueError("Output tensor metadata not found for clamp")
+    # The bounds take the output dtype, since eager clamps an int tensor with
+    # min=0.5 in float32.
+    dtype = out_meta.dtype
 
     out = P.make_or_get_slot(n)
 
