@@ -182,6 +182,8 @@ struct DeferredLogs final {
   // finished exiting crashes on a new thread state and may have freed the
   // writer's saved one.
   bool writer_entering = false;
+  // Outermost binding calls running on daemon threads (see RuntimeErrorScope).
+  std::atomic<int> daemon_calls{0};
   bool exiting = false;
 };
 
@@ -199,6 +201,7 @@ unsigned long main_thread_id = 0;
 
 // The writer's batch that holds the newest line this thread handed over.
 thread_local uint64_t last_deferred_batch = 0;
+thread_local bool runs_exit_handler = false;
 
 void defer_lines(const std::string& lines) noexcept;
 bool deferred_lines_wait();
@@ -282,6 +285,7 @@ bool holds_gil() noexcept {
 // waits for the GIL, and on Linux the unwinding runs the C++ destructors on its
 // stack, which touch Python objects without the GIL. So such a thread never
 // writes its lines through Python. The flag cannot change once the thread runs.
+// Exit also waits for and refuses its binding calls (see RuntimeErrorScope).
 bool on_daemon_thread() {
 #ifdef __linux__
   thread_local const bool daemon = Py_Version < 0x030D0800 &&
@@ -299,6 +303,8 @@ bool on_daemon_thread() {
 // usually catches up within it, while a Python thread in this process never
 // does, since it needs the GIL.
 constexpr int kStderrRoomWaitMs = 100;
+
+constexpr int kExitWaitMs = 1000;
 
 // Whether a line of `size` bytes can go to the process's stderr, waiting up to
 // `wait_ms` for room, so that a thread that holds the GIL never waits on a full
@@ -599,7 +605,12 @@ bool own_deferred_lines_wait() {
 // the waiting lines go out now and later ones go to fd 2 while it has room. A
 // writer that is taking the GIL gets it first, and one that is writing gets a
 // moment to finish, so that its stream is free for Python's last flush.
+// Then daemon threads' calls get up to kExitWaitMs to return, since one can be
+// in Python code that never returns (see RuntimeErrorScope). The lines they log
+// meanwhile go to fd 2 while it has room, and nowhere while a writer still
+// writes (see defer_lines()).
 void write_deferred_logs_at_exit() noexcept {
+  runs_exit_handler = true;
   DeferredLogs& deferred = deferred_logs();
   PendingLogs main_thread_logs;
   PendingLogs logs;
@@ -629,6 +640,14 @@ void write_deferred_logs_at_exit() noexcept {
     } else {
       write_logs_to_python(*waiting);
     }
+  }
+  if (deferred.daemon_calls != 0) {
+    py::gil_scoped_release release;
+    std::unique_lock<std::mutex> lock(deferred.mutex);
+    deferred.writer_changed.wait_for(
+        lock, std::chrono::milliseconds(kExitWaitMs), [&deferred] {
+          return deferred.daemon_calls == 0;
+        });
   }
 }
 
@@ -701,12 +720,26 @@ std::string with_runtime_errors(const char* message) {
 // outer call its own back when a nested call returns. The outermost call owns
 // the lines kept during it and writes them out as it returns. They live on the
 // heap, so a pointer to them stays valid if a callback switches greenlets.
+// A daemon thread's outermost call raises if the bindings' exit handler began
+// before it, except on the thread running that handler: a call can give up
+// the GIL, as to wait for a lock or to convert or copy data, and taking it back
+// after the last atexit handler, which no hook follows, can crash the process.
 struct RuntimeErrorScope final {
   RuntimeErrorScope() : outer_(runtime_errors, runtime_errors_size) {
     runtime_errors_size = 0;
     if (pending_logs == nullptr) {
       logs_ = std::make_unique<PendingLogs>();
       logs_->daemon = on_daemon_thread();
+      if (logs_->daemon) {
+        DeferredLogs& deferred = deferred_logs();
+        std::lock_guard<std::mutex> lock(deferred.mutex);
+        if (deferred.exiting && !runs_exit_handler) {
+          throw std::runtime_error(
+              "cannot call ExecuTorch on a daemon thread while Python exits; "
+              "stop it in an atexit handler added after importing ExecuTorch");
+        }
+        ++deferred.daemon_calls;
+      }
       logs_->direct = stderr_is_process_stderr();
       pending_logs = logs_.get();
     }
@@ -717,6 +750,12 @@ struct RuntimeErrorScope final {
     if (logs_ != nullptr) {
       pending_logs = nullptr;
       write_logs_to_python(*logs_);
+      if (logs_->daemon) {
+        DeferredLogs& deferred = deferred_logs();
+        std::lock_guard<std::mutex> lock(deferred.mutex);
+        --deferred.daemon_calls;
+        deferred.writer_changed.notify_all();
+      }
     }
   }
 
@@ -6063,6 +6102,7 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
   // not thread-safe when Python operations inside a binding release the GIL.
   // It calls Python as it starts and may write to Python as it ends, so it
   // needs the GIL and never follows a py::gil_scoped_release guard.
+  // A binding that can give up the GIL needs it (see RuntimeErrorScope).
   auto call_guard = py::call_guard<RuntimeErrorScope>();
   set_up_log_routing();
 
@@ -6161,7 +6201,8 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
                 : py::object(std::move(array));
           },
           py::arg("dtype") = py::none(),
-          py::arg("copy") = py::none())
+          py::arg("copy") = py::none(),
+          call_guard)
       .def_buffer(&PyExecuTorchResult::buffer)
       .def(
           "__dlpack__",
@@ -6170,7 +6211,8 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
           py::kw_only(),
           py::arg("max_version") = py::none(),
           py::arg("dl_device") = py::none(),
-          py::arg("copy") = py::none())
+          py::arg("copy") = py::none(),
+          call_guard)
       .def("__dlpack_device__", &PyExecuTorchResult::dlpack_device)
       .def(
           "to_host",
@@ -6211,7 +6253,8 @@ PYBIND11_MODULE(EXECUTORCH_PYTHON_MODULE_NAME, m) {
           "is the dtype of the copy, for data that comes the way results of "
           "that dtype export it: for dtypes the buffer protocol cannot "
           "describe, as unsigned integers of the same width. Requires "
-          "bindings built with CUDA support.")
+          "bindings built with CUDA support.",
+          call_guard)
       // Python would otherwise treat a result as always true, and int() and
       // float() would parse its bytes as text.
       .def("__bool__", refuse_scalar_conversion("has no truth value"))

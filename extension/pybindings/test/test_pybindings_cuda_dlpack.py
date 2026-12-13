@@ -1848,6 +1848,86 @@ print("Input on a non-current device was read")
 
         torch.testing.assert_close(downloaded, torch.full(self.shape, 8.0))
 
+    def test_daemon_thread_uploads_at_exit_do_not_crash(self):
+        # from_host() and __dlpack__() asked for a CUDA copy of a host result
+        # give up the GIL to allocate. A daemon thread uploads in a loop while
+        # the main thread exits, and a handler after the bindings' exit hook
+        # waits for its next upload, which the bindings refuse on Linux before
+        # Python 3.13.8.
+        refusing = sys.platform.startswith("linux") and sys.version_info < (3, 13, 8)
+        child = """
+import atexit
+import os
+import sys
+import threading
+
+import numpy as np
+
+kind = sys.argv[1]
+REFUSED = (
+    "cannot call ExecuTorch on a daemon thread while Python exits; "
+    "stop it in an atexit handler added after importing ExecuTorch"
+)
+exited, called, called_at_exit, refused = (threading.Event() for _ in range(4))
+
+
+def worker_failed(args):
+    os.write(2, repr(args.exc_value).encode())
+    os._exit(1)
+
+
+threading.excepthook = worker_failed
+
+
+def after_exit_hook():
+    exited.set()
+    if called_at_exit.wait(30):
+        os.write(1, b"refused" if refused.is_set() else b"ran at exit")
+
+
+# Runs after the exit hook that the bindings register when they load.
+atexit.register(after_exit_hook)
+from executorch.extension.pybindings import portable_lib
+
+host = np.ones(16, dtype=np.float32)
+host_result = portable_lib.ExecuTorchResult.from_host(host).to_host()
+kept = []
+
+
+def run():
+    while not (refused.is_set() or called_at_exit.is_set()):
+        at_exit = exited.is_set()
+        try:
+            if kind == "from_host":
+                kept.append(portable_lib.ExecuTorchResult.from_host(host))
+            else:
+                # (2, 0) is CUDA device 0 in DLPack.
+                kept.append(host_result.__dlpack__(dl_device=(2, 0), copy=True))
+            called.set()
+        except RuntimeError as error:
+            if str(error) != REFUSED:
+                raise
+            refused.set()
+        if at_exit or refused.is_set():
+            called_at_exit.set()
+
+
+threading.Thread(target=run, daemon=True).start()
+assert called.wait(30), "the daemon thread made no upload"
+"""
+        for kind in ("from_host", "dlpack"):
+            with self.subTest(kind=kind):
+                result = subprocess.run(
+                    [sys.executable, "-c", child, kind],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    result.stdout, "refused" if refusing else "ran at exit"
+                )
+
     def test_bfloat16_host_result_moves_to_the_device(self):
         if not self.executorch_output:
             self.skipTest("ExecuTorchResult output was not selected")

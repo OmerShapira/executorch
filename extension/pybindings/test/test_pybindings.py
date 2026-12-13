@@ -1119,15 +1119,23 @@ import sys
 import threading
 import time
 
+
 # Registered before the import, so it runs after the bindings' own exit hook,
-# and the daemon threads log while it sleeps.
-atexit.register(time.sleep, 0.1)
+# and the daemon threads call while it sleeps.
+def after_exit_hook():
+    time.sleep(0.1)
+    if refused.is_set():
+        os.write(1, b"daemon calls refused")
+
+
+atexit.register(after_exit_hook)
 
 from executorch.extension.pybindings import portable_lib
 
 
 # The daemon threads below. Python calls any thread it did not start a daemon.
 spinners = set()
+refused = threading.Event()
 
 
 class Sink:
@@ -1149,8 +1157,9 @@ def spin():
     while True:
         try:
             portable_lib._load_program_from_buffer(b"x" * 128)
-        except RuntimeError:
-            pass
+        except RuntimeError as error:
+            if "while Python exits" in str(error):
+                refused.set()
 
 
 if "full" in sys.argv[1]:
@@ -1187,9 +1196,412 @@ print("lines through Python:", "".join(Sink.text).count("Program identifier"))
                 # Another thread wrote them, as a notebook shows only Python's
                 # stderr.
                 self.assertNotIn("lines through Python: 0", completed.stdout)
-            if mode == "replaced":
-                # The lines logged after the bindings' exit hook go to fd 2.
-                self.assertIn("Program identifier", completed.stderr)
+            # Calls that daemon threads start after the bindings' exit hook raise.
+            self.assertIn("daemon calls refused", completed.stdout)
+
+    def test_daemon_thread_calls_do_not_crash_at_exit(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+
+        class Corners(torch.nn.Module):
+            def forward(self, x):
+                for _ in range(8):
+                    x = x @ x
+                return tuple(x[:4, :4] + i for i in range(64))
+
+        x = torch.full((128, 128), 1 / 128)
+        program = to_edge(export(Corners(), (x,))).to_executorch()
+        bundled = serialize_from_bundled_program_to_flatbuffer(
+            BundledProgram(
+                program,
+                [MethodTestSuite("forward", [MethodTestCase((x,), Corners()(x))])],
+            )
+        )
+        attributes = to_edge(
+            export(ModuleAddWithAttributes(), ModuleAddWithAttributes().get_inputs())
+        ).to_executorch(ExecutorchBackendConfig(emit_mutable_buffer_names=True))
+
+        class Tiles(torch.nn.Module):
+            def forward(self, x):
+                return x.repeat(8, 8)
+
+        # NumPy gives up the GIL inside a cast only when it has this many items.
+        tiles = to_edge(export(Tiles(), (x,))).to_executorch()
+        # Turning outputs into torch tensors, or a NumPy cast in __array__(),
+        # gives up the GIL inside a call. The daemon threads pass NumPy inputs
+        # and keep their outputs, since freeing a torch tensor gives up the GIL
+        # too, which torch alone can abort on. A handler after the bindings' exit
+        # hook waits for a looping thread's next call, so that the thread really
+        # calls at exit, and then checks that the exiting thread can still call.
+        refusing = sys.platform.startswith("linux") and sys.version_info < (3, 13, 8)
+        script = """
+import _thread
+import atexit
+import os
+import sys
+import threading
+import time
+
+import numpy as np
+import torch
+from torch.overrides import TorchFunctionMode
+
+api, kind, path = sys.argv[1], sys.argv[2], sys.argv[3]
+x = np.full((128, 128), 1 / 128, dtype=np.float32)
+REFUSED = (
+    "cannot call ExecuTorch on a daemon thread while Python exits; "
+    "stop it in an atexit handler added after importing ExecuTorch"
+)
+refusing = sys.platform.startswith("linux") and sys.version_info < (3, 13, 8)
+exited, called, called_at_exit, refused, converted = (
+    threading.Event() for _ in range(5)
+)
+
+
+def worker_ended(args):
+    if kind != "uncaught" or str(args.exc_value) != REFUSED:
+        os.write(2, repr(args.exc_value).encode())
+        os._exit(1)
+    # As in a loop that does not catch the error, Python prints the
+    # traceback while it exits.
+    refused.set()
+    called_at_exit.set()
+    threading.__excepthook__(args)
+
+
+threading.excepthook = worker_ended
+
+
+def call(target):
+    if api == "bundled":
+        return target.verify_result_with_bundled_expected_output("forward", 0)
+    if api == "attribute":
+        return (target.get_attribute("state"),)
+    if api == "array":
+        target.__array__(np.float64)
+        return ()
+    return target((x,))
+
+
+def after_exit_hook():
+    exited.set()
+    if kind == "slow" and refusing:
+        # Only the bindings' wait lets the conversion finish first.
+        os.write(1, b"converted, " if converted.is_set() else b"converting, ")
+    elif kind != "slow" and called_at_exit.wait(30):
+        os.write(1, b"refused, " if refused.is_set() else b"ran at exit, ")
+    call(late)
+    os.write(1, b"late call ran")
+
+
+# Runs after the exit hook that the bindings register when they load.
+atexit.register(after_exit_hook)
+from executorch.extension.pybindings import portable_lib
+
+if api == "module":
+    executor, late = (portable_lib._load_for_executorch(path) for _ in range(2))
+elif api in ("method", "attribute"):
+    executor, late = (
+        portable_lib._load_program(path).load_method("forward") for _ in range(2)
+    )
+elif api == "array":
+    executor, late = (
+        portable_lib._load_program(path).load_method("forward")((x,))[0]
+        for _ in range(2)
+    )
+else:
+    with open(path, "rb") as handle:
+        buffer = handle.read()
+    executor, late = (
+        portable_lib._load_bundled_program_from_buffer(buffer) for _ in range(2)
+    )
+assert api == "array" or isinstance(call(executor)[0], torch.Tensor)
+converting = threading.Event()
+kept = []
+
+
+class SlowFirstOutput(TorchFunctionMode):
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if not converting.is_set():
+            converting.set()
+            time.sleep(0.3)
+            converted.set()
+        return func(*args, **(kwargs or {}))
+
+
+def run():
+    if kind == "slow":
+        with SlowFirstOutput():
+            kept.append(call(executor))
+        return
+    while not (refused.is_set() or called_at_exit.is_set()):
+        at_exit = exited.is_set()
+        try:
+            if kind == "split":
+                executor.set_inputs((x,))
+                executor.execute()
+                kept.append(executor.get_outputs())
+            else:
+                kept.append(call(executor))
+            called.set()
+        except RuntimeError as error:
+            if kind == "uncaught" or not refusing or str(error) != REFUSED:
+                raise
+            refused.set()
+        if at_exit or refused.is_set():
+            called_at_exit.set()
+
+
+if kind == "foreign":
+    # threading takes a thread that it did not start for a daemon thread.
+    _thread.start_new_thread(run, ())
+else:
+    for _ in range(2 if kind == "shared" else 1):
+        threading.Thread(target=run, daemon=True).start()
+if kind == "slow":
+    assert converting.wait(30), "torch never converted an output"
+else:
+    assert called.wait(30), "the daemon thread made no call"
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "program.pte")
+            with open(path, "wb") as handle:
+                handle.write(program.buffer)
+            bundled_path = os.path.join(directory, "program.bpte")
+            with open(bundled_path, "wb") as handle:
+                handle.write(bundled)
+            attributes_path = os.path.join(directory, "attributes.pte")
+            with open(attributes_path, "wb") as handle:
+                handle.write(attributes.buffer)
+            tiles_path = os.path.join(directory, "tiles.pte")
+            with open(tiles_path, "wb") as handle:
+                handle.write(tiles.buffer)
+            for api, kinds, file in (
+                (
+                    "module",
+                    ("loop",) * 3 + ("shared", "slow", "foreign", "uncaught"),
+                    path,
+                ),
+                ("method", ("loop",) * 3 + ("split",) * 3 + ("shared", "slow"), path),
+                ("bundled", ("loop",), bundled_path),
+                ("attribute", ("loop",), attributes_path),
+                ("array", ("loop",), tiles_path),
+            ):
+                for kind in kinds:
+                    try:
+                        completed = subprocess.run(
+                            [sys.executable, "-c", script, api, kind, file],
+                            capture_output=True,
+                            text=True,
+                            timeout=60,
+                            env=dict(
+                                os.environ,
+                                EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT=(
+                                    "executorch" if api == "array" else "torch"
+                                ),
+                            ),
+                        )
+                    except subprocess.TimeoutExpired:
+                        self.fail(f"{api} {kind}: hung at exit")
+                    self.assertEqual(
+                        completed.returncode,
+                        0,
+                        f"{api} {kind}: {completed.stderr[-2000:]}",
+                    )
+                    expected = "refused, " if refusing else "ran at exit, "
+                    if kind == "slow":
+                        expected = "converted, " if refusing else ""
+                    self.assertEqual(
+                        completed.stdout, expected + "late call ran", f"{api} {kind}"
+                    )
+
+    def test_exit_does_not_hang_on_a_daemon_thread_call(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+        refusing = sys.platform.startswith("linux") and sys.version_info < (3, 13, 8)
+
+        class Double(torch.nn.Module):
+            def forward(self, x):
+                return x + x
+
+        program = to_edge(export(Double(), (torch.ones(4),))).to_executorch()
+        # nested: a daemon call reads its input after exit began, and runs a
+        # method of another program meanwhile, which logs an error after the
+        # errors that a slow sys.stderr kept waiting. block: Python code in a
+        # daemon call's conversion of its outputs to torch tensors never returns,
+        # and the wait at exit must still end.
+        script = """
+import atexit
+import os
+import sys
+import threading
+import time
+
+case, path = sys.argv[1], sys.argv[2]
+exit_began = []
+
+
+def worker_failed(args):
+    os.write(2, repr(args.exc_value).encode())
+    os._exit(1)
+
+
+threading.excepthook = worker_failed
+
+
+def check_wait():
+    # The wait for daemon calls is 1 second, far below this.
+    waited = time.monotonic() - exit_began[0]
+    if waited > 10:
+        os.write(2, b"exit waited %.1f s" % waited)
+        os._exit(1)
+
+
+if case == "block":
+    # Runs after the exit hook that the bindings register when they load.
+    atexit.register(check_wait)
+
+import torch
+from torch.overrides import TorchFunctionMode
+from executorch.extension.pybindings import portable_lib
+
+# Runs before that hook.
+atexit.register(lambda: exit_began.append(time.monotonic()))
+method = portable_lib._load_program(path).load_method("forward")
+other = portable_lib._load_program(path).load_method("forward")
+x = torch.ones(4)
+method((x,))
+inside = threading.Event()
+kept = []
+
+
+class RunsOtherAfterExit:
+    def __dlpack_device__(self):
+        return x.__dlpack_device__()
+
+    def __dlpack__(self, **kwargs):
+        inside.set()
+        time.sleep(0.5)
+        logs_an_error(other, 7)
+        os.write(1, b"nested call returned")
+        return x.__dlpack__(**kwargs)
+
+
+def logs_an_error(target, size):
+    try:
+        target((torch.ones(size),))
+    except RuntimeError:
+        pass
+
+
+class SlowStderr:
+    def write(self, text):
+        time.sleep(0.2)
+        os.write(2, text.encode())
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+class BlockOutputs(TorchFunctionMode):
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if getattr(func, "__name__", "") == "as_strided":
+            inside.set()
+            threading.Event().wait()
+        return func(*args, **(kwargs or {}))
+
+
+def run():
+    if case == "nested":
+        for size in (5, 6):
+            logs_an_error(method, size)
+            time.sleep(0.05)
+        # Freeing torch outputs can give up the GIL.
+        kept.append(method((RunsOtherAfterExit(),)))
+    else:
+        with BlockOutputs():
+            method((x,))
+
+
+if case == "nested":
+    # A slow sys.stderr keeps the daemon thread's earlier lines waiting.
+    sys.stderr = SlowStderr()
+threading.Thread(target=run, daemon=True).start()
+assert inside.wait(30), "the daemon call never got inside"
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program_path = os.path.join(directory, "program.pte")
+            with open(program_path, "wb") as handle:
+                handle.write(program.buffer)
+            for case in ("nested", "block"):
+                try:
+                    completed = subprocess.run(
+                        [sys.executable, "-c", script, case, program_path],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        env=dict(
+                            os.environ, EXECUTORCH_PYBINDINGS_TENSOR_OUTPUT="torch"
+                        ),
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{case}: hung at exit")
+                self.assertEqual(
+                    completed.returncode, 0, f"{case}: {completed.stderr[-2000:]}"
+                )
+                if case == "nested" and refusing:
+                    self.assertEqual(completed.stdout, "nested call returned")
+                    # Lines that a call logs while exit waits for it come after
+                    # the lines its thread logged before.
+                    lines = [
+                        completed.stderr.find(f"but received ({size})")
+                        for size in (5, 6, 7)
+                    ]
+                    self.assertTrue(
+                        -1 < lines[0] < lines[1] < lines[2], completed.stderr
+                    )
+
+    def test_main_thread_calls_at_exit_after_import_on_another_thread(self):
+        if self.kernel_mode != "portable":
+            self.skipTest("the script below uses the portable bindings")
+        # Imported first on a thread that threading did not start, threading
+        # takes that thread for the main one and the main thread for a daemon
+        # thread, which still runs the atexit handlers after the bindings' one.
+        script = """
+import _thread
+import atexit
+import os
+
+
+def late_call():
+    portable_lib._get_registered_backend_names()
+    os.write(1, b"late call ran")
+
+
+atexit.register(late_call)
+imported = _thread.allocate_lock()
+imported.acquire()
+
+
+def import_bindings():
+    global portable_lib
+    from executorch.extension.pybindings import portable_lib
+
+    imported.release()
+
+
+_thread.start_new_thread(import_bindings, ())
+imported.acquire()
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+        self.assertEqual(completed.stdout, "late call ran", completed.stderr[-2000:])
 
     def test_runtime_logs_outside_a_call_reach_sys_stderr(self):
         if self.kernel_mode != "portable":

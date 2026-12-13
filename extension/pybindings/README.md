@@ -86,6 +86,27 @@ Calls on a shared method or module are serialized. A sequence of separate
 held by the caller around the whole sequence: `set_inputs` hides the outputs
 until the next `execute`, so another thread's call can land in between.
 
+If daemon threads call ExecuTorch, stop and join them in an `atexit` handler
+that runs before the bindings' one: register it after importing `portable_lib`
+(which `executorch.runtime` imports), or on the main thread after importing the
+LLM runner. On Linux before Python 3.13.8, a daemon thread that takes the GIL
+(Python's global lock) back after the `atexit` handlers ran can crash the
+process. Threads not started by `threading`, other than the main thread, count
+as daemon threads. So there, once the bindings' handler runs:
+
+- it gives daemon threads' calls 1 second to return;
+- a call that a daemon thread makes outside another call raises a `RuntimeError`
+  that says how to avoid it. A loop should catch it and stop: if this error ends
+  a thread, Python may print only the start of its traceback.
+
+So a handler that runs after it, such as one registered before importing
+`portable_lib`, cannot rely on daemon threads' calls: they raise, and
+`queue.join()` there can hang. This does not cover `_get_operator_names()`, the
+CUDA stream objects, the LLM runner, or `ExecuTorchResult` calls other than
+`from_host()`, `__dlpack__()` and `__array__()`. Of these, only the LLM runner's
+`generate()` and `prefill()` give up the GIL. A daemon call still running when
+the wait ends can crash, and so can freeing a torch tensor on a daemon thread.
+
 A run may reuse the memory of inputs that export planned, or write an input in
 place. So each `execute` installs such inputs again from what the caller
 passed, or from the copy the bindings made when an input needed converting. A
