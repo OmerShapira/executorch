@@ -606,6 +606,29 @@ def _export_dense_mask_vision(vision, table, out):
     common.save_pte(program, out, table)
 
 
+def assert_embedding_residency(test, program, *, device):
+    """Where the vision methods keep their rows: on the device, assembled there
+    for ``forward_from_embeddings``, or on the host."""
+    from executorch.exir.schema import DeviceType
+
+    plans = {plan.name: plan for plan in program.executorch_program.execution_plan}
+
+    def placement(name, values):
+        plan = plans[name]
+        infos = [plan.values[i].val.extra_tensor_info for i in values(plan)]
+        return [info.device_type if info else DeviceType.CPU for info in infos]
+
+    rows = DeviceType.CUDA if device else DeviceType.CPU
+    test.assertEqual(
+        placement("forward_from_embeddings", lambda plan: plan.inputs), [rows] * 3
+    )
+    test.assertEqual(
+        placement("embed_text", lambda plan: plan.inputs), [DeviceType.CPU]
+    )
+    for name in ("embed_text", "vision_encoder"):
+        test.assertEqual(placement(name, lambda plan: plan.outputs), [rows], name)
+
+
 @requires_cuda_and_triton
 class Cuda8da4wVisionTest(unittest.TestCase):
     def test_vision_export_shares_decoder_weights_and_cache(self):
@@ -703,6 +726,15 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 self._assert_shared_decoder_weights(token, prefill, embed, draft)
                 self.assertTrue(os.path.isfile(os.path.join(out, "aoti_cuda_blob.ptd")))
                 self._assert_decoder_outputs(program, with_draft)
+                # DFlash keeps host embeddings; Solo assembles them on the device.
+                assert_embedding_residency(self, program, device=not with_draft)
+        if native_dir:
+            # The host-embedding ABI of the same Solo model, for the native
+            # comparison and as an older program.
+            out = os.path.join(native_dir, "solo_host")
+            os.makedirs(out, exist_ok=True)
+            program = self._export(out, False, serving=True, device_embeddings=False)
+            assert_embedding_residency(self, program, device=False)
 
     @staticmethod
     def _delegate(program, method):
@@ -747,7 +779,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                 self.assertEqual(taps.scalar_type, ScalarType.BFLOAT16)
 
     @staticmethod
-    def _export(out, with_draft, *, serving=False):
+    def _export(out, with_draft, *, serving=False, device_embeddings=True):
         from executorch.examples.models.gemma4_31b.cuda_packers import (
             convert_quantized_tensors_for_cuda,
         )
@@ -837,7 +869,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
                     with torch.no_grad():
                         expected = vision(*inputs.as_args()).float().contiguous()
                     expected.numpy().tofile(os.path.join(out, f"{name}.bin"))
-                if not with_draft:
+                if not with_draft and device_embeddings:
                     _export_dense_mask_vision(
                         vision, table, os.path.join(out, "vision_masks")
                     )
@@ -879,6 +911,7 @@ class Cuda8da4wVisionTest(unittest.TestCase):
             kv_layout="sequence",
             max_kv_seqs=1,
             kv_cache_dtype="bf16" if with_draft else "q4_gs32_zpf16",
+            device_embeddings=device_embeddings,
         )
 
 

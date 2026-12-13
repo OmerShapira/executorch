@@ -76,7 +76,7 @@ class MuseGlimmerPreparedInput final : public batching::PreparedInput {
     MuseGlimmerImageSpan span;
     batching::ContentKey key;
     // Only the bound executor's engine thread replaces RGB with encoded rows.
-    mutable std::variant<MuseGlimmerRGBImage, std::vector<uint16_t>> data;
+    mutable std::variant<MuseGlimmerRGBImage, TensorPtr> data;
   };
   struct Backing {
     Backing(

@@ -23,6 +23,8 @@
 
 #ifdef EXECUTORCH_BUILD_CUDA
 #include <cuda_runtime.h>
+#include <executorch/extension/cuda/caller_stream.h>
+#include <executorch/extension/cuda/cuda_allocator.h>
 #endif
 
 #define STBI_ONLY_JPEG
@@ -439,6 +441,56 @@ MuseGlimmerVisionRuntime::prepare_decoded_image(
   prepared.num_soft_tokens = inputs.num_soft_tokens;
   prepared.hidden_dim = config_.expected_hidden_dim;
   prepared.vision_encoder_ms = vision_encoder_ms;
+  if (config_.device_embeddings) {
+#ifdef EXECUTORCH_BUILD_CUDA
+    if (embeddings.device_type() != executorch::aten::DeviceType::CUDA ||
+        embeddings.strides()[2] != 1 ||
+        embeddings.strides()[1] != config_.expected_hidden_dim) {
+      ET_LOG(Error, "Muse Glimmer vision_encoder must return dense CUDA rows");
+      return Error::InvalidProgram;
+    }
+    using ::executorch::extension::cuda::CudaAllocator;
+    int current = -1;
+    if (cudaGetDevice(&current) != cudaSuccess) {
+      return Error::Internal;
+    }
+    const auto device =
+        static_cast<executorch::runtime::etensor::DeviceIndex>(current);
+    const auto stream =
+        ::executorch::extension::cuda::getCallerStream().value_or(
+            cudaStreamPerThread);
+    const size_t bytes = static_cast<size_t>(num_values) * sizeof(uint16_t);
+    ET_ASSIGN_OR_RETURN(
+        rows, CudaAllocator::allocate_async(bytes, device, stream));
+    // The last owner may be on any thread; a stream-ordered free does not wait
+    // for the device.
+    prepared.device_embeddings = make_tensor_ptr(
+        {1,
+         static_cast<executorch::aten::SizesType>(inputs.num_soft_tokens),
+         static_cast<executorch::aten::SizesType>(config_.expected_hidden_dim)},
+        rows,
+        config_.activation_dtype,
+        executorch::aten::Device(executorch::aten::DeviceType::CUDA, device),
+        executorch::aten::TensorShapeDynamism::STATIC,
+        [device](void* data) {
+          CudaAllocator::deallocate_async(data, device, cudaStreamPerThread);
+        });
+    // Before another method reuses the encoder's output, and finished before
+    // the rows can be released.
+    if (cudaMemcpyAsync(
+            rows,
+            embeddings.const_data_ptr(),
+            bytes,
+            cudaMemcpyDeviceToDevice,
+            stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      return Error::Internal;
+    }
+    return prepared;
+#else
+    return Error::NotSupported;
+#endif
+  }
   prepared.embeddings.resize(static_cast<size_t>(num_values));
   ET_CHECK_OK_OR_RETURN_ERROR(copy_tensor_to_host(
       embeddings,

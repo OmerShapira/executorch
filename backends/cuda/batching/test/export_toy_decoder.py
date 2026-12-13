@@ -21,6 +21,10 @@ CudaExecutor drives, lowered in the cell layout:
 - ``mg_widths/``: Muse Glimmer's method set: forward_{1,2,4,...,64}, and
   forward_others from 64 tokens selecting at least five rows, over longer
   prompts, so steps of every width up to 65 can be formed.
+- ``embeddings_host/``, ``embeddings_device/`` and
+  ``embeddings_device_sampling/``: sparse's methods plus ``embed_text`` and a
+  dynamic ``forward_from_embeddings`` over [5, 32] rows, taking host inputs,
+  device inputs, and device inputs with device logits and samplers.
 
 Each has ``expected.txt``: one ``prompt;continuation`` line per prompt, the
 greedy continuation computed eagerly with the neutral reference cache.
@@ -83,8 +87,10 @@ class ToyDecoder(nn.Module):
             self.head.weight[successor, torch.arange(VOCAB)] = 1.0
 
     def forward(self, tokens, input_pos, logits_to_keep):
-        x = self.embed(tokens)
-        length = tokens.shape[1]
+        return self.from_embeddings(self.embed(tokens), input_pos, logits_to_keep)
+
+    def from_embeddings(self, x, input_pos, logits_to_keep):
+        length = x.shape[1]
         position = input_pos.reshape(-1, 1)
         for layer in range(len(WINDOWS)):
             q = self.q[layer](x).view(1, length, N_HEADS, HEAD_DIM).transpose(1, 2)
@@ -95,6 +101,24 @@ class ToyDecoder(nn.Module):
             )
             x = x + self.o[layer](y.transpose(1, 2).reshape(1, length, -1))
         return self.head(x[:, logits_to_keep, :])[0].float()
+
+
+class EmbedText(nn.Module):
+    def __init__(self, model: ToyDecoder) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, tokens):
+        return self.model.embed(tokens)
+
+
+class ForwardFromEmbeddings(nn.Module):
+    def __init__(self, model: ToyDecoder) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, x, input_pos, logits_to_keep):
+        return self.model.from_embeddings(x, input_pos, logits_to_keep)
 
 
 def _manifest(max_step: int, max_cells: int) -> str:
@@ -172,6 +196,18 @@ ARTIFACTS = {
             for i, n in enumerate((1, 3, 7, 12, 20, 28, 40, 50))
         ),
     },
+    "embeddings_host": {"static": (1, 2, 4, 8), "min_rows": 5, "embeddings": "host"},
+    "embeddings_device": {
+        "static": (1, 2, 4, 8),
+        "min_rows": 5,
+        "embeddings": "device",
+    },
+    "embeddings_device_sampling": {
+        "static": (1, 2, 4, 8),
+        "min_rows": 5,
+        "embeddings": "device",
+        "device_sampling": True,
+    },
 }
 
 
@@ -184,6 +220,7 @@ def export(
     max_cells: int = MAX_CELLS,
     prompts=PROMPTS,
     new_tokens: int = NEW_TOKENS,
+    embeddings: str | None = None,
 ) -> None:
     import torch._inductor.config as inductor_config
     from executorch.backends.cuda.cuda_backend import CudaBackend
@@ -244,7 +281,27 @@ def export(
             dynamic_shapes=({1: width}, {0: width}, {0: rows}),
             strict=True,
         )
+        if embeddings:
+            embedded = Dim("embedded", min=min_rows, max=max_step)
+            programs["forward_from_embeddings"] = torch.export.export(
+                ForwardFromEmbeddings(model),
+                (
+                    torch.zeros(1, max_step, DIM, dtype=torch.bfloat16),
+                    torch.arange(max_step, **long),
+                    torch.zeros(max_step, **long),
+                ),
+                dynamic_shapes=({1: embedded}, {0: embedded}, {0: rows}),
+                strict=True,
+            )
     forward_methods = list(programs)
+    if embeddings:
+        with torch.no_grad():
+            programs["embed_text"] = torch.export.export(
+                EmbedText(model),
+                (torch.zeros(1, max_step, **long),),
+                dynamic_shapes=({1: Dim("embed_width", min=1, max=max_step)},),
+                strict=True,
+            )
     if device_sampling:
         sample_rows = Dim("sample_rows", min=1, max=8)
         logits = torch.zeros(8, VOCAB)
@@ -288,10 +345,15 @@ def export(
         constant_methods["get_min_prefill_chunk"] = min_rows
     # With device sampling the forwards' logits stay on the device, planned in
     # device memory, and the samplers take them there.
+    device_embeddings = embeddings == "device"
     device = {
         name: PropagateDeviceConfig(
-            skip_d2h_for_method_outputs=device_sampling and name in forward_methods,
-            skip_h2d_for_method_inputs=device_sampling and name not in forward_methods,
+            skip_d2h_for_method_outputs=(device_sampling and name in forward_methods)
+            or (device_embeddings and name == "embed_text"),
+            skip_h2d_for_method_inputs=(
+                device_sampling and name in ("sample", "sample_argmax")
+            )
+            or (device_embeddings and name == "forward_from_embeddings"),
         )
         for name in programs
     }
@@ -339,6 +401,7 @@ def main() -> None:
             artifact.get("max_cells", MAX_CELLS),
             artifact.get("prompts", PROMPTS),
             artifact.get("new_tokens", NEW_TOKENS),
+            artifact.get("embeddings"),
         )
 
 
