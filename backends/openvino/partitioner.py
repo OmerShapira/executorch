@@ -15,6 +15,9 @@ from executorch.backends.openvino.preprocess import (
     OpenvinoBackend,
 )
 from executorch.exir.backend.backend_details import CompileSpec
+from executorch.exir.backend.canonical_partitioners.group_partitioner import (
+    GroupBasedPartitioner,
+)
 from executorch.exir.backend.partitioner import (
     DelegationSpec,
     Partitioner,
@@ -26,7 +29,7 @@ from openvino.frontend.pytorch.torchdynamo.op_support import (  # type: ignore[i
 )
 
 from torch.export.exported_program import ExportedProgram
-from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner, Partition
+from torch.fx.passes.infra.partitioner import Partition
 from torch.fx.passes.operator_support import OperatorSupportBase
 
 # OpenVINO converts these to nothing, so their output is their input.
@@ -210,7 +213,7 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
             op_type = str(node.target)
 
         if op_type == "getitem":
-            # A partition can neither take nor return a tuple.
+            # No partition may take or return a tuple. GroupBasedPartitioner needs this.
             return self.is_node_supported(submodules, node.all_input_nodes[0])
 
         if node.name in self._enabled_ops_by_name:
@@ -346,7 +349,7 @@ class OpenvinoPartitioner(Partitioner):
         :param exported_program: The exported program.
         :return: A PartitionResult containing the partitioned graph and delegation tags.
         """
-        partitioner = CapabilityBasedPartitioner(
+        partitioner = GroupBasedPartitioner(
             exported_program.graph_module,
             OpenvinoOperatorsSupport(
                 self._op_types_to_skip,
