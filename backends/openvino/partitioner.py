@@ -193,7 +193,7 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         self._op_names_to_skip = op_names_to_skip
         self._enabled_ops_by_name = enabled_ops_by_name
 
-    def is_node_supported(self, _, node: torch.fx.Node) -> bool:
+    def is_node_supported(self, submodules, node: torch.fx.Node) -> bool:
         """
         Checks if a given node is supported by OpenVINO.
 
@@ -209,15 +209,16 @@ class OpenvinoOperatorsSupport(OperatorSupportBase):
         else:
             op_type = str(node.target)
 
+        if op_type == "getitem":
+            # A partition can neither take nor return a tuple.
+            return self.is_node_supported(submodules, node.all_input_nodes[0])
+
         if node.name in self._enabled_ops_by_name:
             return True
 
         supported_ops = (
             OperatorSupport(options)._support_dict | self.extended_support_dict
         )
-        if op_type == "getitem":
-            return True
-
         if op_type in self.bool_unsupported_ops and _reads_only_bool(node):
             print("Op not supported for bool tensors: ", "torch.ops." + str(op_type))
             return False
