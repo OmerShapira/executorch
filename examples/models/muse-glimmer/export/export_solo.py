@@ -29,6 +29,7 @@ linears take dequant + matmul, which ``forward_others`` runs unpadded.
 """
 
 import argparse
+import copy
 import gc
 import json
 import types
@@ -478,6 +479,7 @@ def export_cuda_batching(  # noqa: C901
         offgraph_kv_cache_geometry,
         q4_gs32_zpf16_kv_layer_dtypes,
         replace_8da4w_weights_for_cuda,
+        use_key_range_vision_attention,
     )
     from executorch.exir import (
         EdgeCompileConfig,
@@ -654,9 +656,13 @@ def export_cuda_batching(  # noqa: C901
                 dynamic_shapes=({1: Dim("embed_width", min=1, max=max_step_tokens)},),
                 strict=True,
             )
+        # A shallow copy, so the caller's encoder keeps its forward.
+        encoder = copy.copy(vision_model)
+        use_key_range_vision_attention(encoder)
         programs["vision_encoder"] = common.export_vision_encoder(
-            vision_model, pos_embed_table, max_vision_patches
+            encoder, pos_embed_table, max_vision_patches, key_ranges=True
         )
+        del encoder
         del vision_model
     del model
     gc.collect()

@@ -95,12 +95,14 @@ runtime::Result<int64_t> check_vision_abi(
   // the original limit (which need not be divisible by four).
   const int64_t patches = (published_patches / 4) * 4;
   ET_ASSIGN_OR_RETURN(meta, module.method_meta("vision_encoder"));
-  if (meta.num_inputs() != 9 || meta.num_outputs() != 1) {
+  const size_t inputs = meta.num_inputs();
+  if ((inputs != 8 && inputs != 9) || meta.num_outputs() != 1) {
     return Error::InvalidProgram;
   }
   ET_CHECK_OK_OR_RETURN_ERROR(check_backends(meta, backend));
-  // Host preprocessing's nine-input ABI; inspect it without loading vision.
-  for (size_t i = 0; i < 9; ++i) {
+  // Host preprocessing's ABI: two dense masks at 6 and 7 (nine inputs), or
+  // key ranges at 6 (eight); inspect it without loading vision.
+  for (size_t i = 0; i < inputs; ++i) {
     ET_ASSIGN_OR_RETURN(input, meta.input_tensor_meta(i));
     bool valid = false;
     if (i == 0) {
@@ -110,7 +112,9 @@ runtime::Result<int64_t> check_vision_abi(
       valid = tensor_abi(input, aten::ScalarType::BFloat16, {1, patches, 1536});
     } else if (i == 2 || i == 3) {
       valid = tensor_abi(input, aten::ScalarType::Float, {patches, 48});
-    } else if (i == 6 || i == 7) {
+    } else if (i == 6 && inputs == 8) {
+      valid = tensor_abi(input, aten::ScalarType::Int, {patches, 2});
+    } else if ((i == 6 || i == 7) && inputs == 9) {
       valid =
           tensor_abi(input, aten::ScalarType::Bool, {1, 1, patches, patches});
     } else {

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -98,6 +99,9 @@ class MuseGlimmerVisionRuntime final {
 
  private:
   MuseGlimmerVisionRuntimeConfig config_;
+  // Whether the encoder takes per-token key ranges instead of dense masks;
+  // unset when its signature cannot be read.
+  std::optional<bool> key_ranges_;
   std::vector<float> pos_embed_table_;
 };
 

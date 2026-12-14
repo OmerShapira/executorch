@@ -186,6 +186,16 @@ MuseGlimmerVisionRuntime::MuseGlimmerVisionRuntime(
     throw std::invalid_argument(
         "MuseGlimmerVisionRuntime limits must be positive");
   }
+  // Input 6 holds Int key ranges, or in older exports the Bool dense masks.
+  const auto encoder = config_.module->method_meta("vision_encoder");
+  if (encoder.ok()) {
+    const auto input = encoder->input_tensor_meta(6);
+    if (input.ok() &&
+        (input->scalar_type() == executorch::aten::ScalarType::Int ||
+         input->scalar_type() == executorch::aten::ScalarType::Bool)) {
+      key_ranges_ = input->scalar_type() == executorch::aten::ScalarType::Int;
+    }
+  }
   pos_embed_table_ =
       muse_glimmer_vision::load_pos_embed_table(config_.pos_embed_path);
 }
@@ -333,10 +343,21 @@ MuseGlimmerVisionRuntime::prepare_decoded_image(
   if (rgb == nullptr || !validate_image_dimensions(width, height, config_)) {
     return Error::InvalidArgument;
   }
+  if (!key_ranges_) {
+    ET_LOG(
+        Error,
+        "Muse Glimmer vision_encoder takes neither key ranges nor dense masks");
+    return Error::InvalidProgram;
+  }
   muse_glimmer_vision::VisionInputs inputs;
   try {
     inputs = muse_glimmer_vision::preprocess_image(
-        rgb, width, height, pos_embed_table_, config_.max_image_tokens);
+        rgb,
+        width,
+        height,
+        pos_embed_table_,
+        config_.max_image_tokens,
+        /*dense_masks=*/!*key_ranges_);
   } catch (const std::exception& exception) {
     ET_LOG(
         Error,
@@ -345,38 +366,30 @@ MuseGlimmerVisionRuntime::prepare_decoded_image(
     return Error::InvalidExternalData;
   }
 
+  std::vector<::executorch::extension::TensorPtr> tensors{
+      inputs.patches,
+      inputs.pos_emb,
+      inputs.cos_2d,
+      inputs.sin_2d,
+      inputs.sparse_perm,
+      inputs.inv_perm};
+  if (*key_ranges_) {
+    tensors.push_back(inputs.key_ranges);
+  } else {
+    tensors.push_back(inputs.global_mask);
+    tensors.push_back(inputs.sparse_mask);
+  }
+  tensors.push_back(inputs.pixel_perm);
   std::vector<EValue> encoder_inputs;
-  encoder_inputs.reserve(9);
+  encoder_inputs.reserve(tensors.size());
+  for (auto& tensor : tensors) {
 #ifdef EXECUTORCH_BUILD_CUDA
-  std::vector<::executorch::extension::TensorPtr> device_inputs;
-  device_inputs.reserve(9);
-  const executorch::aten::Device cuda_device(
-      executorch::aten::DeviceType::CUDA, 0);
-  const auto stage_input = [&](const auto& input) {
-    device_inputs.push_back(
-        ::executorch::extension::clone_tensor_ptr_to(input, cuda_device));
-    encoder_inputs.emplace_back(device_inputs.back());
-  };
-  stage_input(inputs.patches);
-  stage_input(inputs.pos_emb);
-  stage_input(inputs.cos_2d);
-  stage_input(inputs.sin_2d);
-  stage_input(inputs.sparse_perm);
-  stage_input(inputs.inv_perm);
-  stage_input(inputs.global_mask);
-  stage_input(inputs.sparse_mask);
-  stage_input(inputs.pixel_perm);
-#else
-  encoder_inputs.emplace_back(inputs.patches);
-  encoder_inputs.emplace_back(inputs.pos_emb);
-  encoder_inputs.emplace_back(inputs.cos_2d);
-  encoder_inputs.emplace_back(inputs.sin_2d);
-  encoder_inputs.emplace_back(inputs.sparse_perm);
-  encoder_inputs.emplace_back(inputs.inv_perm);
-  encoder_inputs.emplace_back(inputs.global_mask);
-  encoder_inputs.emplace_back(inputs.sparse_mask);
-  encoder_inputs.emplace_back(inputs.pixel_perm);
+    tensor = ::executorch::extension::clone_tensor_ptr_to(
+        tensor,
+        executorch::aten::Device(executorch::aten::DeviceType::CUDA, 0));
 #endif
+    encoder_inputs.emplace_back(tensor);
+  }
 
   std::lock_guard<std::mutex> guard(*config_.execution_mutex);
   const auto encoder_start = std::chrono::steady_clock::now();
