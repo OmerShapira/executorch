@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -78,7 +79,313 @@ def _model_quant(entry):
     return (entry["model"]["repo"], entry["model"]["name"], entry["quant"])
 
 
+def _run_cuda_unittest_job(job, shard="", probe="", outcome=""):
+    """Exercise the workflow's Bash without installing, building, or using a GPU."""
+    stubs = """
+bash() { echo "bash $*"; }
+conda() { echo "conda $*"; }
+pip() { echo "pip $*"; }
+nproc() { echo 8; }
+timeout() {
+    echo "timeout $*"
+    if [[ "$PROBE" == timeout ]]; then
+        return 124
+    fi
+    shift 2
+    export -f cmake ctest nproc
+    command "$@"
+}
+cmake() {
+    echo "cmake $*"
+    if [[ "$PROBE" == "cmake $*" && "$OUTCOME" == fail ]]; then
+        return 5
+    fi
+    if [[ "$*" == "--build cmake-out --target executor_runner "* ]]; then
+        mkdir -p cmake-out
+        touch cmake-out/executor_runner
+        chmod +x cmake-out/executor_runner
+    fi
+}
+ctest() {
+    echo "ctest $*"
+    if [[ "$1" == --preset && "$PWD" != */backends/cuda/runtime/shims/tests ]]; then
+        return 6
+    fi
+    if [[ "$PROBE" == "ctest $*" ]]; then
+        case "$OUTCOME" in
+            fail) return 5 ;;
+            skip) echo '[  SKIPPED ] CudaExecutor.Test' ;;
+        esac
+    fi
+}
+python() {
+    echo "python $*"
+    if [[ -n "$PROBE" && "$*" == *"$PROBE"* ]]; then
+        case "$OUTCOME" in
+            fail) return 5 ;;
+            skip)
+                if [[ "$1 $2" == "-m unittest" ]]; then
+                    echo 'OK (skipped=1)'
+                else
+                    echo '========================= 1 skipped in 0.01s ========================='
+                fi ;;
+        esac
+    fi
+}
+"""
+    script = WORKFLOW["jobs"][job]["with"]["script"]
+    env = {**os.environ, "LC_ALL": "C", "PROBE": probe, "OUTCOME": outcome}
+    env.pop("LD_LIBRARY_PATH", None)
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "backends/cuda/runtime/shims/tests").mkdir(parents=True)
+        script = script.replace("${{ matrix.shard }}", shard).replace("/tmp/", "./")
+        return subprocess.run(
+            ["bash", "-c", stubs + script],
+            cwd=tmp,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+
 class CudaWorkflowTest(unittest.TestCase):
+    def test_runtime_job_covers_system_paths(self):
+        jobs = WORKFLOW["jobs"]
+        system_paths = {
+            line.strip() for line in jobs["unittest-cuda"]["if"].splitlines()
+        }
+        runtime_paths = {
+            line.strip() for line in jobs["unittest-cuda-runtime"]["if"].splitlines()
+        }
+        self.assertEqual(system_paths - runtime_paths, set())
+
+    def test_attention_shard_only_runs_varlen_sdpa(self):
+        job = WORKFLOW["jobs"]["unittest-cuda"]
+        self.assertEqual(
+            job["strategy"]["matrix"], {"shard": ["kernel", "system", "attention"]}
+        )
+        result = _run_cuda_unittest_job("unittest-cuda", "attention")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [
+                "bash ./install_executorch.sh",
+                "conda install -y -c conda-forge libstdcxx-ng>=12",
+                "python -c import torch; raise SystemExit(not torch.cuda.is_available())",
+                "python -m pytest backends/cuda/tests/test_sdpa_varlen.py "
+                "-v -o addopts= --durations=20",
+            ],
+        )
+        self._assert_timings(
+            result.stderr,
+            "ExecuTorch install",
+            "libstdc++ install",
+            "variable-length SDPA tests",
+        )
+        failed = _run_cuda_unittest_job(
+            "unittest-cuda", "attention", "test_sdpa_varlen.py", "fail"
+        )
+        self.assertEqual(failed.returncode, 5, failed.stderr)
+
+    def test_attention_stops_before_pytest_without_cuda(self):
+        result = _run_cuda_unittest_job(
+            "unittest-cuda", "attention", "torch.cuda.is_available()", "fail"
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("PyTorch cannot see a CUDA device", result.stdout)
+        self.assertNotIn("python -m pytest", result.stdout)
+
+    def test_shards_build_only_the_runner_and_keep_native_tests(self):
+        for shard, native_test, timing in (
+            ("kernel", "test_chunk_gated_delta_rule.py", "backend kernel tests"),
+            (
+                "system",
+                "backends/cuda/tests backends/cuda/passes/tests",
+                "backend system and pass tests",
+            ),
+        ):
+            with self.subTest(shard=shard):
+                result = _run_cuda_unittest_job("unittest-cuda", shard)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = result.stdout.splitlines()
+                cmake = [line for line in lines if line.startswith("cmake ")]
+                self.assertEqual(
+                    cmake,
+                    [
+                        "cmake --preset llm-release-cuda",
+                        "cmake --build cmake-out --target executor_runner --parallel 8",
+                    ],
+                )
+                pytest = next(line for line in lines if native_test in line)
+                self.assertLess(lines.index(cmake[-1]), lines.index(pytest))
+                stages = [
+                    "ExecuTorch install",
+                    "libstdc++ install",
+                    "executor_runner configure and build",
+                    "Qwen requirements install",
+                    timing,
+                ]
+                attention_test = "backends/cuda/tests/test_sdpa_varlen.py"
+                if shard == "kernel":
+                    self.assertNotIn(attention_test, pytest.split())
+                    for name in (
+                        "test_chunk_gated_delta_rule.py",
+                        "test_fused_moe.py",
+                        "test_topk.py",
+                        "test_tq4_sdpa.py",
+                    ):
+                        self.assertIn(f"backends/cuda/tests/{name}", pytest.split())
+                else:
+                    self.assertIn(f"--ignore={attention_test}", pytest.split())
+                    self.assertNotIn(attention_test, pytest.split())
+                    self.assertNotIn(
+                        "--ignore=backends/cuda/tests/test_output_stride_rearrange.py",
+                        pytest,
+                    )
+                    for name in ("test_cuda_weight_metadata.py", "test_merge_ptes.py"):
+                        self.assertIn(f"--ignore=backends/cuda/tests/{name}", pytest)
+                    for row in WORKFLOW["jobs"]["unittest-cuda-quantized-gemm"][
+                        "strategy"
+                    ]["matrix"]["include"]:
+                        for path in row["tests"].split():
+                            self.assertIn(f"--ignore={path}", pytest.split())
+                    for name in (
+                        "test_quantize_roundtrip.py",
+                        "test_turboquant.py",
+                        "test_sampler.py",
+                    ):
+                        self.assertIn(
+                            f"examples/models/qwen3_5_moe/{name}", result.stdout
+                        )
+                    self.assertIn(
+                        "--ignore=examples/models/gemma4_31b/tests/test_mlx_pipeline.py",
+                        result.stdout,
+                    )
+                    stages.extend(
+                        (
+                            "Helion install and import",
+                            "Helion lowering tests",
+                            "GGUF install",
+                            "Qwen 3.5 MoE tests",
+                            "Gemma 4 31B tests",
+                        )
+                    )
+                self._assert_timings(result.stderr, *stages)
+
+    def _assert_timings(self, log, *stages):
+        for stage in stages:
+            self.assertRegex(log, rf"(?m)^CUDA CI: {re.escape(stage)}: \d+\.\d{{3}} s$")
+
+    def test_system_stops_on_probe_failure_or_skip(self):
+        for probe in (
+            "test_device_planned_method",
+            "test_device_placement.py",
+            "test_lower_helion.py",
+        ):
+            for outcome, status in (("fail", 5), ("skip", 1)):
+                with self.subTest(probe=probe, outcome=outcome):
+                    result = _run_cuda_unittest_job(
+                        "unittest-cuda", "system", probe, outcome
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertNotIn("cmake ", result.stdout)
+
+    def test_runtime_tests_use_the_installed_package_then_reuse_the_build(self):
+        result = _run_cuda_unittest_job("unittest-cuda-runtime")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.splitlines()
+        commands = (
+            "timeout --kill-after=30s 45m bash -eux",
+            "cmake --preset llm-release-cuda -DEXECUTORCH_BUILD_TESTS=OFF",
+            "cmake --build --preset llm-release-cuda-install",
+            "cmake --preset default",
+            "cmake --build --preset default --parallel 8",
+            "ctest --preset default --no-tests=error -V",
+            "python -m pytest backends/cuda/tests/test_cuda_weight_metadata.py "
+            "backends/cuda/tests/test_merge_ptes.py -v -o addopts=",
+            "cmake --preset llm-release-cuda -DEXECUTORCH_BUILD_TESTS=ON",
+        )
+        self.assertEqual([line for line in lines if line in commands], list(commands))
+        build = next(
+            line for line in lines if line.startswith("cmake --build cmake-out ")
+        )
+        targets = """
+            test_cuda_allocator test_cuda_allocator_exit test_cuda_mutable_state
+            test_cuda_weight_cache test_cuda_output_copy test_cuda_backend_execute
+            test_cuda_sort_rand test_cuda_current_stream test_cuda_kv_cache
+            test_cuda_guard test_cuda_stream_guard test_step_plan test_cuda_executor
+        """.split()
+        self.assertEqual(build.split()[4:-1], targets)
+        # The allocator regex also runs its process-exit test.
+        selectors = re.findall(
+            r"(?m)^ctest --test-dir cmake-out -R (\w+) ", result.stdout
+        )
+        self.assertCountEqual(
+            selectors, [t for t in targets if t != "test_cuda_allocator_exit"]
+        )
+        self._assert_timings(
+            result.stderr,
+            "shim/package suite total",
+            "native package configure and install",
+            "standalone CUDA shim tests",
+            "weight metadata and PTE merge tests",
+            "native runtime test build",
+            "native runtime tests",
+        )
+
+    def test_shim_failure_does_not_stop_runtime_suite(self):
+        for probe, not_run in (
+            ("cmake --preset default", "cmake --build --preset default"),
+            ("cmake --build --preset default --parallel 8", "ctest --preset default"),
+            ("ctest --preset default --no-tests=error -V", None),
+        ):
+            with self.subTest(probe=probe):
+                result = _run_cuda_unittest_job(
+                    "unittest-cuda-runtime", probe=probe, outcome="fail"
+                )
+                self.assertEqual(result.returncode, 5, result.stderr)
+                self.assertIn("CUDA shim suite failed", result.stdout)
+                self.assertIn("-R test_cuda_stream_guard ", result.stdout)
+                if not_run:
+                    self.assertNotIn(not_run, result.stdout)
+
+    def test_shim_timeout_still_runs_runtime_suite(self):
+        result = _run_cuda_unittest_job("unittest-cuda-runtime", probe="timeout")
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("CUDA shim suite timed out after 45 minutes", result.stdout)
+        self.assertNotIn("-DEXECUTORCH_BUILD_TESTS=OFF", result.stdout)
+        self.assertIn("-R test_cuda_stream_guard ", result.stdout)
+        self._assert_timings(result.stderr, "shim/package suite total")
+
+    def test_runtime_failure_or_skip_does_not_stop_shim_suite(self):
+        for probe, outcome, status, not_run in (
+            ("test_cuda_weight_metadata.py", "fail", 5, "-DEXECUTORCH_BUILD_TESTS=ON"),
+            (
+                "ctest --test-dir cmake-out -R test_cuda_mutable_state --output-on-failure -V",
+                "fail",
+                5,
+                "-R test_cuda_weight_cache ",
+            ),
+            (
+                "ctest --test-dir cmake-out -R test_cuda_executor --output-on-failure -V",
+                "skip",
+                1,
+                "-R test_cuda_guard ",
+            ),
+        ):
+            with self.subTest(probe=probe):
+                result = _run_cuda_unittest_job(
+                    "unittest-cuda-runtime", probe=probe, outcome=outcome
+                )
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn(
+                    "ctest --preset default --no-tests=error -V", result.stdout
+                )
+                self.assertIn("CUDA runtime suite failed", result.stdout)
+                self.assertNotIn(not_run, result.stdout)
+                if outcome == "skip":
+                    self.assertIn("test_cuda_executor skipped", result.stdout)
+
     def test_build_matrix_covers_supported_cuda_versions(self):
         job = WORKFLOW["jobs"]["test-cuda-builds"]
         self.assertEqual(
