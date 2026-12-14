@@ -426,3 +426,16 @@ TEST_F(OpScatterAddOutTest, ValidZeroDimInputOneDimIndexAndOneDimSrc) {
   op_scatter_add_out(self, 0, index, src, out);
   EXPECT_TENSOR_EQ(out, tf_data.make({}, {16}));
 }
+
+TEST_F(OpScatterAddOutTest, SecondIndexOutOfBoundsDies) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  Tensor self = tf_data.make({3}, {10, 20, 30});
+  // A bounds check that reads this index as 32-bit values sees only zeros.
+  Tensor index = tf_index.make({2}, {0, 3});
+  Tensor src = tf_data.make({3}, {1, 2, 3});
+  Tensor out = tf_data.zeros({3});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_scatter_add_out(self, 0, index, src, out));
+}

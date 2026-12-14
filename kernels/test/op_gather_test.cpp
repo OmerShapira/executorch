@@ -377,3 +377,16 @@ TEST_F(OpGatherOutTest, InvalidOneDimInputAndZeroDimIndex) {
   ET_EXPECT_KERNEL_FAILURE(
       context_, op_gather_out(self, 0, index, sparse_grad, out));
 }
+
+TEST_F(OpGatherOutTest, SecondIndexOutOfBoundsDies) {
+  TensorFactory<ScalarType::Long> tf_index;
+  TensorFactory<ScalarType::Float> tf_data;
+
+  Tensor self = tf_data.make({3}, {10, 20, 30});
+  // A bounds check that reads this index as 32-bit values sees only zeros.
+  Tensor index = tf_index.make({2}, {0, 3});
+  bool sparse_grad = false;
+  Tensor out = tf_data.zeros({2});
+  ET_EXPECT_KERNEL_FAILURE(
+      context_, op_gather_out(self, 0, index, sparse_grad, out));
+}
