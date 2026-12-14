@@ -5,6 +5,11 @@
 
 #include <executorch/runtime/core/memory_allocator.h>
 
+// c10's flat_hash_map moves empty SmallVectors, losing the room reset() needs.
+#if defined(USE_C10_FLAT_HASH_MAP) && defined(USE_C10_SMALL_VECTOR)
+#error "USE_C10_FLAT_HASH_MAP and USE_C10_SMALL_VECTOR cannot be combined"
+#endif
+
 #ifdef USE_C10_SMALL_VECTOR
 #include <c10/util/SmallVector.h>
 #else
@@ -59,6 +64,10 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
   // New invariants must be written.
   FlatHashMap<size_t, SmallVector<void*, 16>> available_map_;
   FlatHashMap<void*, size_t> allocation_map_;
+  // Number of blocks malloced for each size, cached or in use.
+  // available_map_[size].capacity() >= block_counts_[size] for every size, so
+  // reset() can cache every block without allocating.
+  FlatHashMap<size_t, size_t> block_counts_;
   // Since allocation_map_ and other member variables are mutated/read via
   // all public APIs, we need a mutex to protect concurrent access to these
   // instance members.
@@ -83,6 +92,8 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
   void* allocate(
       size_t size,
       size_t alignment = kCachingAllocatorDefaultAlignment) override;
+  // Returns every block handed out since the last reset to the cache, or frees
+  // everything when over max_size. Does not allocate.
   void reset() override;
   ~CPUCachingAllocator();
 };

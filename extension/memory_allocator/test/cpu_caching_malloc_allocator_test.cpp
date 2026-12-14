@@ -24,7 +24,22 @@ class CPUCachingAllocatorTest : public ::testing::Test {
   }
 };
 
-bool is_aligned(const void* ptr, size_t alignment) {
+// Reads the protected cache, so tests can check the room reset() needs.
+class TestCachingAllocator : public CPUCachingAllocator {
+ public:
+  using CPUCachingAllocator::CPUCachingAllocator;
+
+  // The capacity of each cache slot, in map order.
+  std::vector<size_t> slot_capacities() const {
+    std::vector<size_t> capacities;
+    for (const auto& it : available_map_) {
+      capacities.push_back(it.second.capacity());
+    }
+    return capacities;
+  }
+};
+
+static bool is_aligned(const void* ptr, size_t alignment) {
   uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
   return (addr & (alignment - 1)) == 0;
 }
@@ -306,6 +321,44 @@ TEST_F(CPUCachingAllocatorTest, ResetMultipleTimes) {
     auto p2 = allocator.allocate(512);
     EXPECT_EQ(p, p2);
     allocator.reset();
+  }
+}
+
+TEST_F(CPUCachingAllocatorTest, ResetDoesNotAllocate) {
+  TestCachingAllocator allocator(1024 * 1024); // 1MB max size
+
+  for (int round = 0; round < 3; ++round) {
+    // Each round, reset() caches more blocks of one size than in any round
+    // before, and 2 blocks of a size it has never cached, since 1 always fits.
+    for (int i = 0; i < 20 * (round + 1); ++i) {
+      EXPECT_NE(allocator.allocate(256), nullptr);
+    }
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_NE(allocator.allocate(64 * (round + 1)), nullptr);
+    }
+
+    // reset() could only allocate by adding a cache slot or growing one.
+    const auto capacities = allocator.slot_capacities();
+    allocator.reset();
+    EXPECT_EQ(allocator.slot_capacities(), capacities);
+  }
+}
+
+TEST_F(CPUCachingAllocatorTest, ResetOverMaxSizeDoesNotGrowCache) {
+  TestCachingAllocator allocator(1024); // 1KB max size
+
+  std::vector<size_t> capacities;
+  for (int round = 0; round < 3; ++round) {
+    for (int i = 0; i < 20; ++i) {
+      EXPECT_NE(allocator.allocate(256), nullptr);
+    }
+    // Freeing everything must also forget the block counts, or the room kept
+    // for the cache grows every round.
+    if (round > 0) {
+      EXPECT_EQ(allocator.slot_capacities(), capacities);
+    }
+    capacities = allocator.slot_capacities();
+    allocator.reset(); // Over the max size, so this frees everything.
   }
 }
 

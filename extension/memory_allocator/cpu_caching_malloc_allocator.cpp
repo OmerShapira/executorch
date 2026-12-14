@@ -27,24 +27,31 @@ void* CPUCachingAllocator::allocate(size_t size, size_t alignment) {
   size = adjusted_size_value.get();
 
   std::lock_guard<std::mutex> guard(mutex_);
-  const auto& it = available_map_.find(size);
+  auto& cached = available_map_[size];
   // Two choices here.
   // 1. Return cached memory
   // 2. Allocate new memory
   // 2 can lead to current_size > max_size_
-  if (it == available_map_.end() || it->second.empty()) {
+  if (cached.empty()) {
+    // Make room before malloc, so reset() can cache the new block without
+    // allocating, and a failed reservation leaves no block behind.
+    auto& block_count = block_counts_[size];
+    if (cached.capacity() <= block_count) {
+      cached.reserve(2 * block_count + 1);
+    }
     void* ptr = std::malloc(size);
     if (ptr == nullptr) {
       ET_LOG(Error, "Failed to allocate memory");
       return nullptr;
     }
+    ++block_count;
     current_size_ += size;
-    allocation_map_[ptr] = size;
-    return alignPointer(ptr, alignment);
+    cached.push_back(ptr);
   }
-  void* ptr = it->second.back();
-  it->second.pop_back();
+  // Record the block while the cache still holds it, so a throw cannot leak it.
+  void* ptr = cached.back();
   allocation_map_[ptr] = size;
+  cached.pop_back();
   return alignPointer(ptr, alignment);
 }
 
@@ -58,6 +65,7 @@ void CPUCachingAllocator::free_everything() {
     }
   }
   available_map_.clear();
+  block_counts_.clear();
   for (const auto& it : allocation_map_) {
     void* ptr = it.first;
     std::free(ptr);
