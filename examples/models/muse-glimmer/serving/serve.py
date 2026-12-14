@@ -33,6 +33,7 @@ from executorch.examples.llm_server.python.worker_client import spawn_worker
 from executorch.examples.models.muse_glimmer.serving.chat_template import (
     MuseGlimmerChatTemplate as ChatTemplate,
     order_repeated_tool_results,
+    REASONING_EFFORTS,
     resolve_tool_result_names,
 )
 from executorch.examples.models.muse_glimmer.serving.framing import (
@@ -244,6 +245,11 @@ class MuseGlimmerServingChat(ServingChat):
             if isinstance(self._template, ChatTemplate)
             else wire_tool_name
         )
+        self._reasoning_efforts = (
+            self._template.reasoning_efforts
+            if isinstance(self._template, ChatTemplate)
+            else REASONING_EFFORTS
+        )
 
     def _preamble_for_parser(self, preamble: str | None) -> str:
         # When an external template already opened a Harmony channel (such as
@@ -324,33 +330,41 @@ class MuseGlimmerServingChat(ServingChat):
             )
 
     def _normalize_reasoning(self, req):
-        if req.reasoning is None and req.reasoning_effort is None:
-            return req
         reasoning = req.reasoning or {}
         self._validate_reasoning_options(reasoning)
-        effort = reasoning.get("effort")
-        if effort is None:
-            effort = req.reasoning_effort
-        if effort is not None and effort not in ("low", "medium", "high"):
-            raise APIError(
-                400,
-                "Muse reasoning effort must be low, medium or high",
-                "invalid_request_error",
-                "invalid_value",
-            )
         kwargs = dict(req.chat_template_kwargs or {})
-        if effort is not None:
-            if (
-                req.reasoning_effort not in (None, effort)
-                or kwargs.get("reasoning_strength", effort) != effort
-            ):
+        controls = [
+            value
+            for value in (
+                reasoning.get("effort"),
+                req.reasoning_effort,
+                kwargs.get("reasoning_effort"),
+                kwargs.get("reasoning_strength"),
+            )
+            if value is not None
+        ]
+        if not controls and req.reasoning is None:
+            return req
+        if controls:
+            effort = controls[0]
+            if any(value != effort for value in controls[1:]):
                 raise APIError(
                     400,
                     "Conflicting reasoning effort controls",
                     "invalid_request_error",
                     "invalid_value",
                 )
-            kwargs["reasoning_strength"] = effort
+            if effort not in self._reasoning_efforts:
+                *others, last = self._reasoning_efforts
+                raise APIError(
+                    400,
+                    f"Muse reasoning effort must be {', '.join(others)} or {last}",
+                    "invalid_request_error",
+                    "invalid_value",
+                )
+            # Newer templates read reasoning_effort; the bundled one reads
+            # reasoning_strength.
+            kwargs["reasoning_effort"] = kwargs["reasoning_strength"] = effort
         return req.model_copy(
             update={
                 "reasoning": None,

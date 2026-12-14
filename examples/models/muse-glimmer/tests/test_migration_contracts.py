@@ -251,6 +251,143 @@ def test_noop_reasoning_options_are_accepted(reasoning):
     assert client.post("/v1/chat/completions", json=body).status_code == 200
 
 
+def _effort_template():
+    from unittest.mock import patch
+
+    from executorch.examples.models.muse_glimmer.serving.chat_template import (
+        MuseGlimmerChatTemplate,
+    )
+    from jinja2 import Environment
+
+    class Tokenizer:
+        all_special_tokens = []
+        eos_token = None
+
+        def apply_chat_template(self, messages, **kwargs):
+            return (
+                Environment()
+                .from_string(self.chat_template)
+                .render(messages=messages, **kwargs)
+            )
+
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=Tokenizer()):
+        return MuseGlimmerChatTemplate(
+            "unused",
+            chat_template="{{ reasoning_effort | default('unset') }}/"
+            "{{ reasoning_strength }}:{{ messages[-1].content }}",
+        )
+
+
+def _post_effort(template, controls):
+    serving, runtime = _glimmer_serving(
+        [{"text": " to=user<|message|>OK"}], template=template
+    )
+    client = TestClient(build_app(serving, "test-model"))
+    body = {"model": "test-model", "messages": [{"role": "user", "content": "Hi"}]}
+    return client.post("/v1/chat/completions", json={**body, **controls}), runtime
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+@pytest.mark.parametrize(
+    "control",
+    [
+        lambda effort: {"reasoning_effort": effort},
+        lambda effort: {"chat_template_kwargs": {"reasoning_effort": effort}},
+    ],
+)
+def test_bundled_template_renders_reasoning_effort(effort, control):
+    response, runtime = _post_effort(_bundled_template(), control(effort))
+    assert response.status_code == 200
+    assert f"Reasoning strength: {effort}." in runtime.prompts[0].text
+
+
+@pytest.mark.parametrize(
+    "controls",
+    [
+        {"reasoning_effort": "xhigh"},
+        {"reasoning": {"effort": "xhigh"}},
+        {"chat_template_kwargs": {"reasoning_effort": "xhigh"}},
+        {"chat_template_kwargs": {"reasoning_strength": "xhigh"}},
+        {"chat_template_kwargs": {"reasoning_strength": {"level": "low"}}},
+        {"reasoning_effort": "max"},
+    ],
+)
+def test_bundled_template_rejects_unsupported_reasoning_effort(controls):
+    response, runtime = _post_effort(_bundled_template(), controls)
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == (
+        "Muse reasoning effort must be low, medium or high"
+    )
+    assert not runtime.prompts
+
+
+@pytest.mark.parametrize(
+    "controls",
+    [
+        {"reasoning_effort": "xhigh"},
+        {"reasoning": {"effort": "xhigh"}},
+        {"chat_template_kwargs": {"reasoning_effort": "xhigh"}},
+        {"chat_template_kwargs": {"reasoning_strength": "xhigh"}},
+        {"reasoning_effort": "xhigh", "reasoning": {"effort": "xhigh"}},
+    ],
+)
+def test_effort_template_receives_xhigh_under_both_names(controls):
+    response, runtime = _post_effort(_effort_template(), controls)
+    assert response.status_code == 200
+    assert runtime.prompts[0].text.startswith("xhigh/xhigh:Hi")
+
+
+@pytest.mark.parametrize(
+    "controls",
+    [
+        {},
+        {"reasoning": {"exclude": True}},
+    ],
+)
+def test_effort_template_keeps_its_default_without_reasoning_effort(controls):
+    response, runtime = _post_effort(_effort_template(), controls)
+    assert response.status_code == 200
+    assert runtime.prompts[0].text.startswith("unset/:Hi")
+
+
+def test_effort_template_rejects_unknown_reasoning_effort():
+    response, runtime = _post_effort(_effort_template(), {"reasoning_effort": "max"})
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == (
+        "Muse reasoning effort must be low, medium, high or xhigh"
+    )
+    assert not runtime.prompts
+
+
+@pytest.mark.parametrize(
+    "controls",
+    [
+        {"reasoning_effort": "low", "reasoning": {"effort": "high"}},
+        {
+            "reasoning_effort": "low",
+            "chat_template_kwargs": {"reasoning_effort": "high"},
+        },
+        {
+            "reasoning": {"effort": "low"},
+            "chat_template_kwargs": {"reasoning_strength": "high"},
+        },
+        {
+            "chat_template_kwargs": {
+                "reasoning_effort": "low",
+                "reasoning_strength": "high",
+            }
+        },
+    ],
+)
+def test_conflicting_reasoning_effort_controls_are_rejected(controls):
+    response, runtime = _post_effort(_effort_template(), controls)
+    assert response.status_code == 400
+    assert (
+        response.json()["error"]["message"] == "Conflicting reasoning effort controls"
+    )
+    assert not runtime.prompts
+
+
 def test_bundled_template_accepts_tokenizer_without_embedded_template(monkeypatch):
     from executorch.examples.models.muse_glimmer.serving.chat_template import (
         MuseGlimmerChatTemplate,

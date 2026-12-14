@@ -247,8 +247,11 @@ The model adapter qualifies each declared flat tool name as `name.name` in the
 prompt and maps that exact alias back to the original name in responses. Dotted
 names stay unchanged; colliding aliases are rejected. This mapping is local to
 the Muse model adapter and only accepts declared tools. OpenRouter
-`reasoning: {"effort": "low"}` and `reasoning_effort` map to the template's
-`reasoning_strength`; supported values are `low`, `medium`, and `high`.
+`reasoning: {"effort": "low"}`, `reasoning_effort`, and the
+`reasoning_effort` or `reasoning_strength` chat template kwargs must agree and
+are passed to the template as both `reasoning_effort` and `reasoning_strength`.
+The bundled template supports `low`, `medium`, and `high`; a template passed
+with `--chat-template-file` that reads `reasoning_effort` also supports `xhigh`.
 
 Streaming intentionally differs from the legacy buffered fallback for incomplete
 `<|` headers, which are suppressed at EOF; bare `to=` suffixes remain literal text

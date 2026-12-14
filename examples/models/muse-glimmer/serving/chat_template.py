@@ -20,6 +20,8 @@ from executorch.examples.llm_server.python.errors import APIError
 from .framing import body_spans, CONTROLS, recipient_bodies, wire_tool_name
 from .tool_parsers.atem import parameter_value_spans
 
+REASONING_EFFORTS = ("low", "medium", "high")
+
 
 def resolve_tool_result_names(messages):
     names = {}
@@ -129,6 +131,12 @@ class MuseGlimmerChatTemplate(ChatTemplate):
         if "chat_template" not in kwargs and hf_tokenizer_path:
             kwargs["chat_template"] = Path(__file__).with_suffix(".jinja").read_text()
         super().__init__(*args, **kwargs)
+
+    @property
+    def reasoning_efforts(self) -> tuple[str, ...]:
+        if "reasoning_effort" in (self.chat_template_str() or ""):
+            return (*REASONING_EFFORTS, "xhigh")
+        return REASONING_EFFORTS
 
     @cached_property
     def _reasoning_markers(self):

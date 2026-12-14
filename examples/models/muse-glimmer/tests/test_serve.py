@@ -1298,6 +1298,7 @@ def test_openrouter_reasoning_effort_reaches_template(control):
             )
         )
     )
+    assert template.seen["reasoning_effort"] == "low"
     assert template.seen["reasoning_strength"] == "low"
 
 
